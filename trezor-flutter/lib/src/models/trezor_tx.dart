@@ -1,7 +1,10 @@
 import 'dart:typed_data';
 
+import 'package:fast_base58/fast_base58.dart';
 import 'package:fixnum/fixnum.dart';
+import 'package:pointycastle/digests/sha256.dart';
 import 'package:trezor_flutter/src/trezor/protobuf/messages-bitcoin.pb.dart';
+import 'package:trezor_flutter/src/trezor/protobuf/messages-common.pb.dart';
 
 class TrezorPrevTx {
   final TrezorPrevTxMeta meta;
@@ -60,6 +63,8 @@ class TrezorTxInput {
   /// SPENDADDRESS, SPENDMULTISIG, SPENDWITNESS, SPENDP2SHWITNESS, SPENDTAPROOT
   final String? scriptType;
 
+  final TrezorMultisig? multisig;
+
   const TrezorTxInput({
     required this.addressPath,
     required this.prevHash,
@@ -75,6 +80,7 @@ class TrezorTxInput {
     this.ownershipProof,
     this.commitmentData,
     this.scriptType,
+    this.multisig,
   });
 
   TxInput toProtoBuf() => TxInput(
@@ -92,6 +98,7 @@ class TrezorTxInput {
         origIndex: origIndex,
         scriptPubkey: scriptPubkey,
         coinjoinFlags: coinjoinFlags,
+        multisig: multisig?.toProtoBuf(),
       );
 
   InputScriptType? _getInputScriptType(String? inputScriptType) => switch (inputScriptType) {
@@ -111,6 +118,7 @@ class TrezorTxOutput {
   final String? scriptType;
   final List<int>? origHash; // RBF
   final int? origIndex; // RBF
+  final TrezorMultisig? multisig;
 
   const TrezorTxOutput({
     this.address,
@@ -119,6 +127,7 @@ class TrezorTxOutput {
     this.scriptType,
     this.origHash,
     this.origIndex,
+    this.multisig,
   });
 
   TxOutput toProtoBuf() => TxOutput(
@@ -128,6 +137,7 @@ class TrezorTxOutput {
         scriptType: _getOutputScriptType(scriptType),
         origHash: origHash,
         origIndex: origIndex,
+        multisig: multisig?.toProtoBuf(),
       );
 
   OutputScriptType? _getOutputScriptType(String? inputScriptType) => switch (inputScriptType) {
@@ -209,4 +219,78 @@ class TrezorPrevOutput {
   });
 
   PrevOutput toProtoBuf() => PrevOutput(amount: Int64(amount), scriptPubkey: scriptPubkey);
+}
+
+class TrezorHDNode {
+  final int depth;
+  final int fingerprint;
+  final int childNum;
+  final Uint8List chainCode;
+  final Uint8List publicKey;
+
+  const TrezorHDNode({
+    required this.depth,
+    required this.fingerprint,
+    required this.childNum,
+    required this.chainCode,
+    required this.publicKey,
+  });
+
+  factory TrezorHDNode.fromXpub(String xpub) {
+    final raw = Uint8List.fromList(Base58Decode(xpub));
+    if (raw.length != 82) throw ArgumentError("Invalid xpub length");
+
+    final payload = raw.sublist(0, 78);
+    final checksum = SHA256Digest().process(SHA256Digest().process(payload)).sublist(0, 4);
+    for (var i = 0; i < 4; i++) {
+      if (checksum[i] != raw[78 + i]) throw ArgumentError("Invalid xpub checksum");
+    }
+
+    final data = ByteData.sublistView(payload);
+    return TrezorHDNode(
+      depth: payload[4],
+      fingerprint: data.getUint32(5),
+      childNum: data.getUint32(9),
+      chainCode: payload.sublist(13, 45),
+      publicKey: payload.sublist(45, 78),
+    );
+  }
+
+  HDNodeType toProtoBuf() => HDNodeType(
+        depth: depth,
+        fingerprint: fingerprint,
+        childNum: childNum,
+        chainCode: chainCode,
+        publicKey: publicKey,
+      );
+}
+
+class TrezorMultisig {
+  final List<TrezorHDNode> nodes;
+
+  final List<int> addressPath;
+
+  final int m;
+
+  final List<Uint8List>? signatures;
+
+  /// true = sortedmulti (BIP67). Must match how the wallet descriptor was created.
+  final bool sortedPubkeys;
+
+  const TrezorMultisig({
+    required this.nodes,
+    required this.addressPath,
+    required this.m,
+    this.signatures,
+    this.sortedPubkeys = true,
+  });
+
+  MultisigRedeemScriptType toProtoBuf() => MultisigRedeemScriptType(
+        nodes: nodes.map((n) => n.toProtoBuf()),
+        addressN: addressPath,
+        m: m,
+        signatures: signatures ?? List.filled(nodes.length, Uint8List(0)),
+        pubkeysOrder:
+            sortedPubkeys ? MultisigPubkeysOrder.LEXICOGRAPHIC : MultisigPubkeysOrder.PRESERVED,
+      );
 }
