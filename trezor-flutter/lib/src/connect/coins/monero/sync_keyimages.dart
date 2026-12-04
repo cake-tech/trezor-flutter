@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:fixnum/fixnum.dart';
@@ -6,6 +7,14 @@ import 'package:trezor_flutter/src/trezor/protobuf/coins/messages-monero.pb.dart
 import 'package:trezor_flutter/src/trezor/protobuf/utils.dart';
 import 'package:trezor_flutter/src/utils/hex_utils.dart';
 import 'package:trezor_flutter/trezor_flutter.dart';
+
+/// Transfer details sent per [MoneroKeyImageSyncStepRequest].
+///
+/// A THP device (Safe 7) holds a whole message in a fixed 8704 byte buffer, in both directions,
+/// and the step answer takes ~131 bytes per key image. A step with more than 66 transfer
+/// details is therefore refused with `Failure_FirmwareError: Failed to get a sufficiently large
+/// buffer`. 10 is the batch size of Monero's own Trezor client (device_trezor.cpp).
+const moneroKeyImageSyncBatchSize = 10;
 
 Future<MoneroKeyImageResponse> moneroSyncKeyImages(TrezorClient client,
     {required List<MoneroKeyImageTxData> tdis, required Iterable<int> addressN}) async {
@@ -48,27 +57,31 @@ Future<MoneroKeyImageResponse> moneroSyncKeyImages(TrezorClient client,
 
   final allKeyImages = <MoneroExportedKeyImage>[];
 
-  final syncStepRequest = MoneroKeyImageSyncStepRequest(
-    tdis: tdis.map(
-      (e) => MoneroKeyImageSyncStepRequest_MoneroTransferDetails(
-        outKey: hex.decode(e.outKey),
-        txPubKey: hex.decode(e.txPubKey),
-        additionalTxPubKeys: e.additionalTxPubKeys.map((a) => hex.decode(a)),
-        internalOutputIndex: Int64(e.internalOutputIndex),
-        subAddrMajor: e.subAddrMajor,
-        subAddrMinor: e.subAddrMinor,
-      ),
-    ),
-  );
-  final stepResponse = await client.call(
-    syncStepRequest.writeToBuffer(),
-    TrezorMessageType.moneroKeyImageSyncStepRequest,
-  );
-  final stepData = MoneroKeyImageSyncStepAck.fromBuffer(stepResponse.$2);
+  for (var start = 0; start < tdis.length; start += moneroKeyImageSyncBatchSize) {
+    final batch = tdis.sublist(start, min(start + moneroKeyImageSyncBatchSize, tdis.length));
 
-  allKeyImages.addAll(
-    stepData.kis.map((e) => MoneroExportedKeyImage(hex.encode(e.iv), hex.encode(e.blob))),
-  );
+    final syncStepRequest = MoneroKeyImageSyncStepRequest(
+      tdis: batch.map(
+        (e) => MoneroKeyImageSyncStepRequest_MoneroTransferDetails(
+          outKey: hex.decode(e.outKey),
+          txPubKey: hex.decode(e.txPubKey),
+          additionalTxPubKeys: e.additionalTxPubKeys.map((a) => hex.decode(a)),
+          internalOutputIndex: Int64(e.internalOutputIndex),
+          subAddrMajor: e.subAddrMajor,
+          subAddrMinor: e.subAddrMinor,
+        ),
+      ),
+    );
+    final stepResponse = await client.call(
+      syncStepRequest.writeToBuffer(),
+      TrezorMessageType.moneroKeyImageSyncStepRequest,
+    );
+    final stepData = MoneroKeyImageSyncStepAck.fromBuffer(stepResponse.$2);
+
+    allKeyImages.addAll(
+      stepData.kis.map((e) => MoneroExportedKeyImage(hex.encode(e.iv), hex.encode(e.blob))),
+    );
+  }
 
   final finalResponse = await client.call(
     MoneroKeyImageSyncFinalRequest().writeToBuffer(),
