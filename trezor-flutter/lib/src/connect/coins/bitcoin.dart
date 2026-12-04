@@ -140,10 +140,25 @@ class TrezorBitcoin {
 
     return switch (purpose) {
       44 => InputScriptType.SPENDADDRESS, // Legacy P2PKH
+      45 => InputScriptType.SPENDMULTISIG, // Legacy P2SH multisig
+      48 => _getMultisigScriptType(derivationPath), // BIP48 multisig
       49 => InputScriptType.SPENDP2SHWITNESS, // Nested SegWit
       84 => InputScriptType.SPENDWITNESS, // Native SegWit
       86 => InputScriptType.SPENDTAPROOT, // Taproot
       _ => InputScriptType.SPENDWITNESS
+    };
+  }
+
+  /// BIP48: m/48'/coin'/account'/script_type'
+  InputScriptType _getMultisigScriptType(List<int> derivationPath) {
+    if (derivationPath.length < 4) return InputScriptType.SPENDWITNESS;
+
+    final scriptType = derivationPath[3] - BIPPath.hardened;
+
+    return switch (scriptType) {
+      0 => InputScriptType.SPENDMULTISIG, // Legacy P2SH
+      1 => InputScriptType.SPENDP2SHWITNESS, // P2SH-P2WSH
+      _ => InputScriptType.SPENDWITNESS, // P2WSH
     };
   }
 }
