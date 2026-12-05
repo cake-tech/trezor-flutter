@@ -16,6 +16,19 @@ const _thpOverhead = 3 + 16;
 /// Answers like the key image sync of the firmware (core/src/apps/monero/key_image_sync.py),
 /// including the size limit of the THP message buffer.
 class _FakeDevice implements TrezorClient {
+  _FakeDevice({this.tamperStep, this.tamperType, this.encKeyLength = 32, this.failAtStep});
+
+  /// Changes the answer of a step before it is sent, called with the step index
+  final void Function(int step, MoneroKeyImageSyncStepAck ack)? tamperStep;
+
+  /// Replaces the message type of an answer
+  final TrezorMessageType Function(TrezorMessageType type)? tamperType;
+
+  final int encKeyLength;
+
+  /// Step at which the connection is lost
+  final int? failAtStep;
+
   final stepSizes = <int>[];
   final received = <String>[];
   var _numOutputs = 0;
@@ -41,6 +54,10 @@ class _FakeDevice implements TrezorClient {
         if (step.tdis.isEmpty) throw _failure("Empty");
         if (received.length + step.tdis.length > _numOutputs) throw _failure("Too many outputs");
 
+        if (failAtStep == stepSizes.length) {
+          throw const ConnectionLostException(connectionType: ConnectionType.ble);
+        }
+
         stepSizes.add(step.tdis.length);
         final ack = MoneroKeyImageSyncStepAck();
         for (final tdi in step.tdis) {
@@ -51,13 +68,14 @@ class _FakeDevice implements TrezorClient {
             blob: List.filled(112, tdi.outKey.first),
           ));
         }
+        tamperStep?.call(stepSizes.length - 1, ack);
         return _answer(TrezorMessageType.moneroKeyImageSyncStepAck, ack);
 
       case TrezorMessageType.moneroKeyImageSyncFinalRequest:
         if (!_initialized || received.length != _numOutputs) throw _failure("Unexpected message");
         finalized = true;
         return _answer(TrezorMessageType.moneroKeyImageSyncFinalAck,
-            MoneroKeyImageSyncFinalAck(encKey: List.filled(32, 7)));
+            MoneroKeyImageSyncFinalAck(encKey: List.filled(encKeyLength, 7)));
 
       default:
         throw _failure("Unexpected message");
@@ -67,7 +85,7 @@ class _FakeDevice implements TrezorClient {
   (int, Uint8List) _answer(TrezorMessageType type, dynamic message) {
     final bytes = message.writeToBuffer() as Uint8List;
     _checkBuffer(bytes);
-    return (type.raw, bytes);
+    return ((tamperType?.call(type) ?? type).raw, bytes);
   }
 
   void _checkBuffer(Uint8List message) {
@@ -132,6 +150,79 @@ void main() {
       expect(device.finalized, isTrue);
       expect(device.stepSizes, isEmpty);
       expect(result.keyImages, isEmpty);
+    });
+
+    // 25 outputs are synced in the steps 0, 1 and 2 (10, 10 and 5 outputs)
+    Future<MoneroKeyImageResponse> sync(_FakeDevice device) =>
+        moneroSyncKeyImages(device, tdis: _tdis(25), addressN: _addressN);
+
+    final throwsProtocolException = throwsA(isA<TrezorProtocolException>());
+
+    test('rejects a last step with a key image missing', () {
+      final device = _FakeDevice(tamperStep: (step, ack) {
+        if (step == 2) ack.kis.removeLast();
+      });
+
+      expect(sync(device), throwsProtocolException);
+    });
+
+    test('rejects a step with a key image missing', () {
+      final device = _FakeDevice(tamperStep: (step, ack) {
+        if (step == 0) ack.kis.removeLast();
+      });
+
+      expect(sync(device), throwsProtocolException);
+    });
+
+    test('rejects a step with a key image too many', () {
+      final device = _FakeDevice(tamperStep: (step, ack) {
+        if (step == 1) {
+          ack.kis.add(MoneroKeyImageSyncStepAck_MoneroExportedKeyImage(
+            iv: List.filled(12, 9),
+            blob: List.filled(112, 9),
+          ));
+        }
+      });
+
+      expect(sync(device), throwsProtocolException);
+    });
+
+    test('rejects a key image with a wrong iv or blob length', () {
+      final shortIv = _FakeDevice(tamperStep: (step, ack) => ack.kis.first.iv = List.filled(11, 1));
+      final shortBlob =
+          _FakeDevice(tamperStep: (step, ack) => ack.kis.first.blob = List.filled(111, 1));
+      final longBlob =
+          _FakeDevice(tamperStep: (step, ack) => ack.kis.first.blob = List.filled(113, 1));
+
+      expect(sync(shortIv), throwsProtocolException);
+      expect(sync(shortBlob), throwsProtocolException);
+      expect(sync(longBlob), throwsProtocolException);
+    });
+
+    test('rejects an encryption key of the wrong length', () {
+      expect(sync(_FakeDevice(encKeyLength: 31)), throwsProtocolException);
+      expect(sync(_FakeDevice(encKeyLength: 0)), throwsProtocolException);
+    });
+
+    for (final type in [
+      TrezorMessageType.moneroKeyImageExportInitAck,
+      TrezorMessageType.moneroKeyImageSyncStepAck,
+      TrezorMessageType.moneroKeyImageSyncFinalAck,
+    ]) {
+      test('rejects another message in place of ${type.name}', () {
+        final device =
+            _FakeDevice(tamperType: (t) => t == type ? TrezorMessageType.success : t);
+
+        expect(sync(device), throwsProtocolException);
+      });
+    }
+
+    test('returns nothing when the connection is lost between two steps', () async {
+      final device = _FakeDevice(failAtStep: 1);
+
+      await expectLater(sync(device), throwsA(isA<ConnectionLostException>()));
+      expect(device.stepSizes, [10]);
+      expect(device.finalized, isFalse);
     });
   });
 }

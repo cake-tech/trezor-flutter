@@ -19,9 +19,18 @@ final _log = Logger('trezor_flutter.monero.syncKeyImages');
 /// buffer`. 10 is the batch size of Monero's own Trezor client (device_trezor.cpp).
 const moneroKeyImageSyncBatchSize = 10;
 
+/// ChaCha20-Poly1305 nonce of an exported key image
+const _ivLength = 12;
+
+/// Key image and its signature (3 * 32 bytes) plus the Poly1305 tag
+const _blobLength = 96 + 16;
+
+const _encKeyLength = 32;
+
 Future<MoneroKeyImageResponse> moneroSyncKeyImages(TrezorClient client,
     {required List<MoneroKeyImageTxData> tdis, required Iterable<int> addressN}) async {
   _log.info('Syncing ${tdis.length} key images');
+  final stopwatch = Stopwatch()..start();
 
   // Compute hash of all tdis for verification
   final tdHashes = <Uint8List>[];
@@ -52,7 +61,7 @@ Future<MoneroKeyImageResponse> moneroSyncKeyImages(TrezorClient client,
   finalKck.doFinal(hashBytes, 0);
 
   _log.fine('ExportInit: hash=${hex.encode(hashBytes)}');
-  await client.call(
+  final initResponse = await client.call(
     MoneroKeyImageExportInitRequest(
       num: Int64(tdis.length),
       addressN: addressN,
@@ -60,6 +69,7 @@ Future<MoneroKeyImageResponse> moneroSyncKeyImages(TrezorClient client,
     ).writeToBuffer(),
     TrezorMessageType.moneroKeyImageExportInitRequest,
   );
+  _expectType(initResponse.$1, TrezorMessageType.moneroKeyImageExportInitAck);
 
   final allKeyImages = <MoneroExportedKeyImage>[];
 
@@ -78,18 +88,35 @@ Future<MoneroKeyImageResponse> moneroSyncKeyImages(TrezorClient client,
         ),
       ),
     );
-    _log.fine('SyncStep: transfer details $start-${start + batch.length - 1} of ${tdis.length}');
+    final stepRequestBytes = syncStepRequest.writeToBuffer();
+    _log.fine('SyncStep: transfer details $start-${start + batch.length - 1} of ${tdis.length} '
+        '(${stepRequestBytes.length} bytes)');
     final stepResponse = await client.call(
-      syncStepRequest.writeToBuffer(),
+      stepRequestBytes,
       TrezorMessageType.moneroKeyImageSyncStepRequest,
     );
+    _expectType(stepResponse.$1, TrezorMessageType.moneroKeyImageSyncStepAck);
     final stepData = MoneroKeyImageSyncStepAck.fromBuffer(stepResponse.$2);
+
+    // A short answer would be imported as a complete one for the first outputs of the wallet,
+    // so only accept exactly one well-formed key image per transfer detail.
+    if (stepData.kis.length != batch.length) {
+      throw TrezorProtocolException(
+          'Key image sync: got ${stepData.kis.length} key images for ${batch.length} outputs');
+    }
+    for (final ki in stepData.kis) {
+      if (ki.iv.length != _ivLength || ki.blob.length != _blobLength) {
+        throw TrezorProtocolException('Key image sync: malformed key image '
+            '(iv ${ki.iv.length} bytes, blob ${ki.blob.length} bytes)');
+      }
+    }
 
     allKeyImages.addAll(
       stepData.kis.map((e) => MoneroExportedKeyImage(hex.encode(e.iv), hex.encode(e.blob))),
     );
 
-    _log.fine('SyncStep: received ${stepData.kis.length} key images');
+    _log.fine('SyncStep: received ${stepData.kis.length} key images '
+        '(${stepResponse.$2.length} bytes, ${stopwatch.elapsedMilliseconds} ms since start)');
   }
 
   _log.fine('SyncFinal');
@@ -97,11 +124,23 @@ Future<MoneroKeyImageResponse> moneroSyncKeyImages(TrezorClient client,
     MoneroKeyImageSyncFinalRequest().writeToBuffer(),
     TrezorMessageType.moneroKeyImageSyncFinalRequest,
   );
+  _expectType(finalResponse.$1, TrezorMessageType.moneroKeyImageSyncFinalAck);
   final finalData = MoneroKeyImageSyncFinalAck.fromBuffer(finalResponse.$2);
+  if (finalData.encKey.length != _encKeyLength) {
+    throw TrezorProtocolException(
+        'Key image sync: encryption key has ${finalData.encKey.length} bytes');
+  }
 
-  _log.info('Synced ${allKeyImages.length} key images');
+  _log.info('Synced ${allKeyImages.length} key images in ${stopwatch.elapsedMilliseconds} ms');
 
   return MoneroKeyImageResponse(allKeyImages, hex.encode(finalData.encKey));
+}
+
+void _expectType(int received, TrezorMessageType expected) {
+  if (received != expected.raw) {
+    throw TrezorProtocolException(
+        'Key image sync: expected ${expected.name} (${expected.raw}), got message type $received');
+  }
 }
 
 Uint8List _encodeVarint(int n) {
