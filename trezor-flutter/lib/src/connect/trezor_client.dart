@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:logging/logging.dart';
 import 'package:trezor_flutter/src/connect/acquire.dart';
 import 'package:trezor_flutter/src/connect/pairing.dart';
 import 'package:trezor_flutter/src/connect/trezor_thp_call.dart';
@@ -9,6 +10,8 @@ import 'package:trezor_flutter/src/trezor/protobuf/messages-management.pb.dart';
 import 'package:trezor_flutter/src/trezor/protobuf/utils.dart';
 import 'package:trezor_flutter/src/trezor/transformer/v1_transformer.dart';
 import 'package:trezor_flutter/trezor_flutter.dart';
+
+final _log = Logger('trezor_flutter.client');
 
 abstract class TrezorClient {
   static TrezorClient getClientForConnection(TrezorConnection connection, ThpState state,
@@ -183,6 +186,8 @@ class TrezorClientV2 extends TrezorClient {
 
     final features = await call(GetFeatures().writeToBuffer(), TrezorMessageType.getFeatures);
     _features = Features.fromBuffer(features.$2);
+    _log.info('Device: model=${_features!.internalModel} '
+        'firmware=${_features!.majorVersion}.${_features!.minorVersion}.${_features!.patchVersion}');
 
     await createSession(passphrase);
   }

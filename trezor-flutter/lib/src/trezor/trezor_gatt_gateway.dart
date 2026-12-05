@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:logging/logging.dart';
 import 'package:trezor_flutter/src/api/api.dart';
 import 'package:trezor_flutter/src/exceptions/trezor_exception.dart';
 import 'package:trezor_flutter/src/models/connection_type.dart';
@@ -16,6 +18,8 @@ import 'package:universal_ble/universal_ble.dart';
 import 'package:universal_platform/universal_platform.dart';
 
 const _bleWriteTimeout = Duration(seconds: 10);
+
+final _log = Logger('trezor_flutter.ble');
 
 class TrezorGattGateway extends GattGateway {
   final DiscoveredDevice trezor;
@@ -125,13 +129,14 @@ class TrezorGattGateway extends GattGateway {
         if (rawData.isEmpty) return;
 
         if (THPControlByte.decode(rawData.first) == THPControlByte.ackMessage) {
-          print("AckMessage ignored");
+          _log.finer('AckMessage ignored');
           return;
         }
 
         
         if (seenPackages.contains(hex.encode(rawData))) {
-          print("duplicate package ignored: ${hex.encode(rawData)}");
+          _log.warning('Duplicate packet ignored (${rawData.length} bytes, '
+              'header ${hex.encode(rawData.sublist(0, min(3, rawData.length)))})');
           return;
         }
 
@@ -185,7 +190,7 @@ class TrezorGattGateway extends GattGateway {
           _handleOnError(ex);
           _onError?.call(ex);
         } catch (ex) {
-          print("Malformed packet ignored: $ex");
+          _log.warning('Malformed packet ignored: $ex');
           if (_pendingOperations.isNotEmpty) {
             _pendingOperations.first.decodedPackage = null;
           }
