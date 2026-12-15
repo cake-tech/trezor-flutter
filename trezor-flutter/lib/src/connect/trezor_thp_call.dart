@@ -12,14 +12,16 @@ Future<(TrezorMessageType, Uint8List)> thpCall(
   TrezorConnection connection,
   ThpState state,
   Uint8List message,
-  TrezorMessageType messageType,
-) async {
+  TrezorMessageType messageType, {
+  Duration? timeout = defaultOperationTimeout,
+}) async {
   final response = await connection.sendOperation(
     TrezorThpEncryptedOperation(
       state,
       data: message,
       messageType: messageType,
     ),
+    timeout: timeout,
   );
 
   await connection.sendOperation(TrezorThpAckOperation(state));
@@ -32,7 +34,12 @@ Future<(TrezorMessageType, Uint8List)> thpCall(
     state.cancelablePromise = true;
     try {
       return await thpCall(
-          connection, state, ButtonAck().writeToBuffer(), TrezorMessageType.buttonAck);
+        connection,
+        state,
+        ButtonAck().writeToBuffer(),
+        TrezorMessageType.buttonAck,
+        timeout: userInteractionTimeout,
+      );
     } finally {
       state.cancelablePromise = false;
     }
