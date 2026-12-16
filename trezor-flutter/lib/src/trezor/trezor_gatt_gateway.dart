@@ -18,8 +18,8 @@ import 'package:universal_platform/universal_platform.dart';
 
 const _bleWriteTimeout = Duration(seconds: 10);
 
-const _maxRetransmits = 8;
-const _maxAckWait = Duration(seconds: 15);
+// MAX_RETRANSMISSION_COUNT from the THP spec (trezor-thp `channel/mod.rs`)
+const _defaultMaxRetransmits = 50;
 
 // backoff from retransmit_after_ms (trezor-thp `channel/mod.rs`)
 Duration _retransmitAfter(int retry) => Duration(milliseconds: 10300 - 1010000 ~/ (retry + 100));
@@ -44,6 +44,8 @@ class TrezorGattGateway extends GattGateway {
 
   bool _disposed = false;
 
+  final int _maxRetransmits;
+
   final _pendingOperations = ListQueue<_Request>();
   final Function? _onError;
 
@@ -58,7 +60,9 @@ class TrezorGattGateway extends GattGateway {
     BlePacker? packer,
     int mtu = 244,
     Function? onError,
+    int maxRetransmits = _defaultMaxRetransmits,
   })  : _mtu = mtu,
+        _maxRetransmits = maxRetransmits,
         _packer = packer ?? TrezorPacker(),
         _onError = onError;
 
@@ -339,7 +343,7 @@ class TrezorGattGateway extends GattGateway {
           );
         }
         if (attempt > 0) {
-          _log.warning('No ACK from device, retransmitting (attempt $attempt/$_maxRetransmits)');
+          _log.fine('No ACK from device yet, retransmitting (attempt $attempt/$_maxRetransmits)');
         }
 
         try {
@@ -349,9 +353,11 @@ class TrezorGattGateway extends GattGateway {
           _log.warning('BLE write failed (attempt $attempt): $e');
         }
 
-        if (elapsed.elapsed > _maxAckWait) break;
         try {
           await pendingAck.completer.future.timeout(_retransmitAfter(attempt));
+          if (attempt > 0) {
+            _log.info('ACK after $attempt retransmits (${elapsed.elapsedMilliseconds} ms)');
+          }
           return;
         } on TimeoutException {
           // send again
@@ -361,6 +367,7 @@ class TrezorGattGateway extends GattGateway {
       if (pendingAck.completer.isCompleted) {
         return pendingAck.completer.future;
       }
+      _log.warning('No ACK from device after $_maxRetransmits retransmits (${elapsed.elapsed})');
       throw TimeoutException('No THP ACK from device after ${elapsed.elapsed}');
     } finally {
       if (identical(_pendingAck, pendingAck)) _pendingAck = null;
