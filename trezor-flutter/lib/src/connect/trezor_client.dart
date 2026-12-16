@@ -59,9 +59,15 @@ class TrezorClientV1 extends TrezorClient {
 
   @override
   Future<(int, Uint8List)> call(Uint8List message, TrezorMessageType messageType) async {
+    final waitsForUser = [
+      TrezorMessageType.buttonAck,
+      TrezorMessageType.passphraseAck
+    ].contains(messageType);
     final response = await connection.sendOperation(
-        TrezorV1Operation(data: message, messageType: messageType.raw),
-        transformer: const V1Transformer());
+      TrezorV1Operation(data: message, messageType: messageType.raw),
+      transformer: const V1Transformer(),
+      timeout: waitsForUser ? userInteractionTimeout : defaultOperationTimeout,
+    );
 
     switch (response.messageType) {
       case TrezorMessageType.failure:

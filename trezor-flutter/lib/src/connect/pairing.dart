@@ -22,6 +22,7 @@ Future<void> thpPairing(
     state,
     ThpPairingRequest(hostName: hostName, appName: appName).writeToBuffer(),
     TrezorMessageType.thpPairingRequest,
+    timeout: userInteractionTimeout,
   );
 
   final selectMethod = await thpCall(

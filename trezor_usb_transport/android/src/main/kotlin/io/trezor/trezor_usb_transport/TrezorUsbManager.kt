@@ -73,7 +73,7 @@ class TrezorUsbManager {
 
         val chunks = createChunks(data)
         val totalChunks = chunks.size
-        val bulkTimeout = 0 // 0 means no timeout
+        val bulkTimeout = 5000 // ms
 
         for ((index, chunk) in chunks.withIndex()) {
             val bytesWritten =
