@@ -1,13 +1,16 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:trezor_flutter/src/exceptions/trezor_exception.dart';
+import 'package:logging/logging.dart';
+import 'package:trezor_flutter/src/api/api.dart';
 import 'package:trezor_flutter/src/operations/trezor/thp_ack_operation.dart';
 import 'package:trezor_flutter/src/operations/trezor/v1_operation.dart';
 import 'package:trezor_flutter/src/operations/trezor_operations.dart';
 import 'package:trezor_flutter/src/trezor/protobuf/messages-management.pb.dart';
 import 'package:trezor_flutter/src/trezor/protobuf/utils.dart';
 import 'package:trezor_flutter/src/trezor/protocol/decoder.dart';
+import 'package:trezor_flutter/src/trezor/protocol/thp_ack.dart';
 import 'package:trezor_flutter/src/trezor/transformer/v1_transformer.dart';
 import 'package:trezor_flutter/src/utils/buffer.dart';
 import 'package:trezor_flutter/src/utils/exception_utils.dart';
@@ -16,11 +19,17 @@ import 'package:trezor_usb_transport/trezor_usb_transport.dart';
 import 'package:trezor_usb_transport/usb_device.dart';
 import 'package:universal_platform/universal_platform.dart';
 
-import '../api/api.dart';
 import 'protocol/constants/constants_v2.dart';
+
+final _log = Logger('trezor_flutter.usb');
+
+/// Upper bound of ACKs / retransmitted replies skipped while waiting for a single response.
+const _maxSkippedPackets = 16;
 
 class TrezorUsbManager extends ConnectionManager {
   bool _disposed = false;
+
+  Uint8List? _lastRxMessage;
 
   final _usbTransport = TrezorUsbTransport();
 
@@ -34,6 +43,7 @@ class TrezorUsbManager extends ConnectionManager {
       final usbDevice = UsbDevice.fromIdentifier(device.id);
       await _usbTransport.requestPermission(usbDevice);
       await _usbTransport.open(usbDevice);
+      _lastRxMessage = null;
     } on PlatformException catch (ex) {
       throw TrezorExceptionUtils.fromPlatformException(ex, connectionType);
     }
@@ -43,6 +53,7 @@ class TrezorUsbManager extends ConnectionManager {
   Future<void> disconnect(String deviceId) async {
     if (_disposed) throw TrezorManagerDisposedException(connectionType);
 
+    _lastRxMessage = null;
     try {
       await _usbTransport.close();
     } on PlatformException catch (ex) {
@@ -64,16 +75,12 @@ class TrezorUsbManager extends ConnectionManager {
       await _usbTransport.transferOut(payload);
 
       final reader = ByteDataReader();
-      if (operation is TrezorThpAckOperation) return operation.read(reader);
-
-      var response = await _readResponse();
-
-      if (response case TrezorPackageV2 responsev2) {
-        if (responsev2.headers.controlByte == THPControlByte.ackMessage) {
-          print("AckMessage ignored");
-          response = await _readResponse();
-        }
+      if (operation is TrezorThpAckOperation) {
+        _log.fine('Sent THP ACK ${toHex(payload)}');
+        return operation.read(reader);
       }
+
+      final response = await _readThpResponse();
 
       if (transformer != null) {
         final transformed = await transformer.onTransform([response.asUint8List()]);
@@ -181,6 +188,37 @@ class TrezorUsbManager extends ConnectionManager {
     } on PlatformException catch (ex) {
       throw TrezorExceptionUtils.fromPlatformException(ex, connectionType);
     }
+  }
+
+  Future<TrezorPackage> _readThpResponse() async {
+    for (var skipped = 0; skipped <= _maxSkippedPackets; skipped++) {
+      final response = await _readResponse();
+      if (response is! TrezorPackageV2) return response;
+
+      final controlByte = THPControlByte.decode(response.headers.controlByteRaw);
+      if (controlByte == THPControlByte.ackMessage) {
+        _log.fine('Device ACK (bit ${(response.headers.controlByteRaw >> 3) & 1}) skipped');
+        continue;
+      }
+      if (!isThpDataMessage(controlByte)) return response;
+
+      final bytes = response.asUint8List();
+      final last = _lastRxMessage;
+      if (last != null && listEquals(last, bytes)) {
+        final ack = buildThpAckFor(bytes);
+        _log.warning(
+            'Device retransmitted its last reply (seq bit ${thpSeqBit(bytes)}), re-sending ACK ${toHex(ack)}');
+        await _usbTransport.transferOut(ack);
+        continue;
+      }
+
+      _log.fine('Received THP data message (seq bit ${thpSeqBit(bytes)}, ${bytes.length} bytes)');
+      _lastRxMessage = bytes;
+      return response;
+    }
+
+    throw TimeoutException(
+        'No THP response from device after skipping $_maxSkippedPackets ACKs/retransmissions');
   }
 
   Future<TrezorPackage> _readResponse() async {

@@ -8,9 +8,9 @@ import 'package:trezor_flutter/src/models/connection_type.dart';
 import 'package:trezor_flutter/src/models/discovered_device.dart';
 import 'package:trezor_flutter/src/operations/trezor/thp_ack_operation.dart';
 import 'package:trezor_flutter/src/operations/trezor_operations.dart';
-import 'package:trezor_flutter/src/trezor/crypto/crc32.dart';
 import 'package:trezor_flutter/src/trezor/protocol/constants/constants_v2.dart';
 import 'package:trezor_flutter/src/trezor/protocol/decoder.dart';
+import 'package:trezor_flutter/src/trezor/protocol/thp_ack.dart';
 import 'package:trezor_flutter/src/trezor/trezor_packer.dart';
 import 'package:trezor_flutter/src/utils/buffer.dart';
 import 'package:universal_ble/universal_ble.dart';
@@ -23,14 +23,6 @@ const _defaultMaxRetransmits = 50;
 
 // backoff from retransmit_after_ms (trezor-thp `channel/mod.rs`)
 Duration _retransmitAfter(int retry) => Duration(milliseconds: 10300 - 1010000 ~/ (retry + 100));
-
-bool _isThpDataMessage(THPControlByte? controlByte) => const {
-      THPControlByte.handshakeInitReq,
-      THPControlByte.handshakeInitRes,
-      THPControlByte.handshakeCompReq,
-      THPControlByte.handshakeCompRes,
-      THPControlByte.encrypted,
-    }.contains(controlByte);
 
 final _log = Logger('trezor_flutter.ble');
 
@@ -161,7 +153,7 @@ class TrezorGattGateway extends GattGateway {
         }
 
         final isContinuation = rawData.first == THPControlByte.continuationPacket.byte;
-        final isDataStart = _isThpDataMessage(controlByte);
+        final isDataStart = isThpDataMessage(controlByte);
 
         if (isContinuation && _droppingRetransmission) return;
 
@@ -172,7 +164,7 @@ class TrezorGattGateway extends GattGateway {
           if (last != null && listEquals(last, rawData)) {
             _log.warning('Device retransmitted its last reply, re-sending ACK');
             _droppingRetransmission = true;
-            unawaited(_sendAckFor(rawData).catchError(
+            unawaited(_sendPackets(_packer.pack(buildThpAckFor(rawData), 244)).catchError(
                 (Object e) => _log.warning('Failed to re-send ACK: $e')));
             return;
           }
@@ -320,7 +312,7 @@ class TrezorGattGateway extends GattGateway {
 
     // Only THP data messages (handshake + encrypted) are ACKed by the device. Skip ACK tracking if
     // another message is already waiting for one (e.g. an out-of-band cancel).
-    if (_isThpDataMessage(THPControlByte.decode(output.first)) && _pendingAck == null) {
+    if (isThpDataMessage(THPControlByte.decode(output.first)) && _pendingAck == null) {
       await _sendWithRetransmit(payloads, ackBit: (output.first >> 4) & 1);
     } else {
       await _sendPackets(payloads);
@@ -389,16 +381,6 @@ class TrezorGattGateway extends GattGateway {
     if (pendingAck != null && !pendingAck.completer.isCompleted) {
       pendingAck.completer.complete();
     }
-  }
-
-  Future<void> _sendAckFor(Uint8List firstPacket) {
-    final seqBit = (firstPacket[0] >> 4) & 1;
-    final writer = ByteDataWriter()
-      ..writeUint8(THPControlByte.ackMessage.byte | (seqBit << 3))
-      ..write(firstPacket.sublist(1, 3)) // channel
-      ..writeUint16(crcLength);
-    writer.writeUint32(CRC32.compute(writer.toBytes()));
-    return _sendPackets(_packer.pack(writer.toBytes(), 244));
   }
 
   Future<void> _sendPackets(List<Uint8List> payloads) async {
