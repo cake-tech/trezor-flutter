@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:logging/logging.dart';
 import 'package:trezor_flutter/src/api/api.dart';
@@ -9,15 +8,29 @@ import 'package:trezor_flutter/src/models/connection_type.dart';
 import 'package:trezor_flutter/src/models/discovered_device.dart';
 import 'package:trezor_flutter/src/operations/trezor/thp_ack_operation.dart';
 import 'package:trezor_flutter/src/operations/trezor_operations.dart';
+import 'package:trezor_flutter/src/trezor/crypto/crc32.dart';
 import 'package:trezor_flutter/src/trezor/protocol/constants/constants_v2.dart';
 import 'package:trezor_flutter/src/trezor/protocol/decoder.dart';
 import 'package:trezor_flutter/src/trezor/trezor_packer.dart';
 import 'package:trezor_flutter/src/utils/buffer.dart';
-import 'package:trezor_flutter/src/utils/hex_utils.dart';
 import 'package:universal_ble/universal_ble.dart';
 import 'package:universal_platform/universal_platform.dart';
 
 const _bleWriteTimeout = Duration(seconds: 10);
+
+const _maxRetransmits = 8;
+const _maxAckWait = Duration(seconds: 15);
+
+// backoff from retransmit_after_ms (trezor-thp `channel/mod.rs`)
+Duration _retransmitAfter(int retry) => Duration(milliseconds: 10300 - 1010000 ~/ (retry + 100));
+
+bool _isThpDataMessage(THPControlByte? controlByte) => const {
+      THPControlByte.handshakeInitReq,
+      THPControlByte.handshakeInitRes,
+      THPControlByte.handshakeCompReq,
+      THPControlByte.handshakeCompRes,
+      THPControlByte.encrypted,
+    }.contains(controlByte);
 
 final _log = Logger('trezor_flutter.ble');
 
@@ -33,6 +46,12 @@ class TrezorGattGateway extends GattGateway {
 
   final _pendingOperations = ListQueue<_Request>();
   final Function? _onError;
+
+  _PendingAck? _pendingAck;
+
+  Uint8List? _lastRxFirstPacket;
+
+  bool _droppingRetransmission = false;
 
   TrezorGattGateway({
     required this.trezor,
@@ -116,7 +135,9 @@ class TrezorGattGateway extends GattGateway {
       );
 
 
-      final seenPackages = <String>[];
+      _lastRxFirstPacket = null;
+      _droppingRetransmission = false;
+
       // TODO this would cause issues if we have multiple gatt gateway instances in parallel
       UniversalBle.onValueChange = (
         final String deviceId,
@@ -128,23 +149,39 @@ class TrezorGattGateway extends GattGateway {
         if (_disposed) return;
         if (rawData.isEmpty) return;
 
-        if (THPControlByte.decode(rawData.first) == THPControlByte.ackMessage) {
-          _log.finer('AckMessage ignored');
+        final controlByte = THPControlByte.decode(rawData.first);
+
+        if (controlByte == THPControlByte.ackMessage) {
+          _onAckReceived(rawData.first);
           return;
         }
 
-        
-        if (seenPackages.contains(hex.encode(rawData))) {
-          _log.warning('Duplicate packet ignored (${rawData.length} bytes, '
-              'header ${hex.encode(rawData.sublist(0, min(3, rawData.length)))})');
-          return;
+        final isContinuation = rawData.first == THPControlByte.continuationPacket.byte;
+        final isDataStart = _isThpDataMessage(controlByte);
+
+        if (isContinuation && _droppingRetransmission) return;
+
+        if (isDataStart) {
+          _droppingRetransmission = false;
+
+          final last = _lastRxFirstPacket;
+          if (last != null && listEquals(last, rawData)) {
+            _log.warning('Device retransmitted its last reply, re-sending ACK');
+            _droppingRetransmission = true;
+            unawaited(_sendAckFor(rawData).catchError(
+                (Object e) => _log.warning('Failed to re-send ACK: $e')));
+            return;
+          }
+
+          // reply is an implicit ACK
+          _completePendingAck();
         }
 
         if (_pendingOperations.isEmpty) {
           if (!_disposed) {
             // if not disposed, this is a WTF level error
             _onError?.call(
-              UnexpectedDataPacketException(
+              const UnexpectedDataPacketException(
                 reason: UnexpectedDataPacketReason.receivedDataWithNoPendingRequest,
                 connectionType: ConnectionType.ble,
               ),
@@ -155,7 +192,11 @@ class TrezorGattGateway extends GattGateway {
 
         try {
           final request = _pendingOperations.first;
-          seenPackages.add(hex.encode(rawData));
+
+          if (isDataStart) {
+            request.decodedPackage = null;
+            request.firstPacket = rawData;
+          }
 
           if (request.decodedPackage == null) {
             request.decodedPackage = TrezorDecoder.decodePackage(rawData);
@@ -183,8 +224,10 @@ class TrezorGattGateway extends GattGateway {
 
           final response = await request.operation.read(reader);
 
-          seenPackages.clear();
-          _pendingOperations.removeFirst();
+          if (request.firstPacket != null) {
+            _lastRxFirstPacket = request.firstPacket;
+          }
+          _pendingOperations.remove(request);
           request.completer.complete(response);
         } on TrezorException catch (ex) {
           _handleOnError(ex);
@@ -194,7 +237,6 @@ class TrezorGattGateway extends GattGateway {
           if (_pendingOperations.isNotEmpty) {
             _pendingOperations.first.decodedPackage = null;
           }
-          seenPackages.clear();
         }
       };
     } catch (e) {
@@ -206,7 +248,20 @@ class TrezorGattGateway extends GattGateway {
   @override
   Future<void> disconnect() async {
     _disposed = true;
-    _pendingOperations.clear();
+    const error = DeviceNotConnectedException(
+      connectionType: ConnectionType.ble,
+      requestedOperation: 'gatt_gateway: disconnect',
+    );
+    final pendingAck = _pendingAck;
+    _pendingAck = null;
+    if (pendingAck != null && !pendingAck.completer.isCompleted) {
+      pendingAck.completer.completeError(error);
+    }
+    while (_pendingOperations.isNotEmpty) {
+      final request = _pendingOperations.removeFirst();
+      if (!request.completer.isCompleted) request.completer.completeError(error);
+    }
+
     await UniversalBle.disconnect(trezor.device.id);
   }
 
@@ -227,14 +282,21 @@ class TrezorGattGateway extends GattGateway {
 
     final completer = Completer<T>.sync();
 
-    if (operation is! TrezorThpAckOperation) {
-      _pendingOperations.addFirst(_Request(operation, transformer, completer));
+    if (operation is TrezorThpAckOperation) {
+      await _writePayloads(operation);
+      completer.complete();
+      return completer.future;
     }
 
-    await _writePayloads(operation);
+    completer.future.ignore();
+    final request = _Request(operation, transformer, completer);
+    _pendingOperations.addFirst(request);
 
-    if (operation is TrezorThpAckOperation) {
-      completer.complete();
+    try {
+      await _writePayloads(operation);
+    } catch (_) {
+      _pendingOperations.remove(request);
+      rethrow;
     }
 
     return completer.future;
@@ -243,10 +305,96 @@ class TrezorGattGateway extends GattGateway {
   @override
   Future<void> sendWriteOnly(TrezorOperation operation) => _writePayloads(operation);
 
+  /// Encodes [operation] exactly once and sends it.
+  ///
+  /// [TrezorOperation.write] advances the THP sequence bit and nonce, so a retransmission must
+  /// resend the same bytes and never re-encode.
   Future<void> _writePayloads(TrezorOperation operation) async {
     final writer = ByteDataWriter();
     final output = await operation.write(writer);
     final payloads = _packer.pack(output, 244);
+
+    // Only THP data messages (handshake + encrypted) are ACKed by the device. Skip ACK tracking if
+    // another message is already waiting for one (e.g. an out-of-band cancel).
+    if (_isThpDataMessage(THPControlByte.decode(output.first)) && _pendingAck == null) {
+      await _sendWithRetransmit(payloads, ackBit: (output.first >> 4) & 1);
+    } else {
+      await _sendPackets(payloads);
+    }
+  }
+
+  /// Sends [payloads] and waits for the device's ACK, retrying the same bytes with the
+  /// [_retransmitAfter]-backoff.
+  Future<void> _sendWithRetransmit(List<Uint8List> payloads, {required int ackBit}) async {
+    final pendingAck = _PendingAck(ackBit);
+    pendingAck.completer.future.ignore(); // errors are observed via the loop below
+    _pendingAck = pendingAck;
+    try {
+      final elapsed = Stopwatch()..start();
+      for (var attempt = 0; attempt <= _maxRetransmits; attempt++) {
+        if (_disposed) {
+          throw const DeviceNotConnectedException(
+            connectionType: ConnectionType.ble,
+            requestedOperation: 'gatt_gateway: retransmit',
+          );
+        }
+        if (attempt > 0) {
+          _log.warning('No ACK from device, retransmitting (attempt $attempt/$_maxRetransmits)');
+        }
+
+        try {
+          await _sendPackets(payloads);
+        } catch (e) {
+          if (pendingAck.completer.isCompleted) break;
+          _log.warning('BLE write failed (attempt $attempt): $e');
+        }
+
+        if (elapsed.elapsed > _maxAckWait) break;
+        try {
+          await pendingAck.completer.future.timeout(_retransmitAfter(attempt));
+          return;
+        } on TimeoutException {
+          // send again
+        }
+      }
+
+      if (pendingAck.completer.isCompleted) {
+        return pendingAck.completer.future;
+      }
+      throw TimeoutException('No THP ACK from device after ${elapsed.elapsed}');
+    } finally {
+      if (identical(_pendingAck, pendingAck)) _pendingAck = null;
+    }
+  }
+
+  void _onAckReceived(int controlByte) {
+    final ackBit = (controlByte >> 3) & 1;
+    final pendingAck = _pendingAck;
+    if (pendingAck != null && pendingAck.ackBit == ackBit) {
+      _completePendingAck();
+    } else {
+      _log.finer('Unexpected ACK (bit $ackBit) ignored');
+    }
+  }
+
+  void _completePendingAck() {
+    final pendingAck = _pendingAck;
+    if (pendingAck != null && !pendingAck.completer.isCompleted) {
+      pendingAck.completer.complete();
+    }
+  }
+
+  Future<void> _sendAckFor(Uint8List firstPacket) {
+    final seqBit = (firstPacket[0] >> 4) & 1;
+    final writer = ByteDataWriter()
+      ..writeUint8(THPControlByte.ackMessage.byte | (seqBit << 3))
+      ..write(firstPacket.sublist(1, 3)) // channel
+      ..writeUint16(crcLength);
+    writer.writeUint32(CRC32.compute(writer.toBytes()));
+    return _sendPackets(_packer.pack(writer.toBytes(), 244));
+  }
+
+  Future<void> _sendPackets(List<Uint8List> payloads) async {
     for (final payload in payloads) {
       await UniversalBle.write(
         trezor.device.id,
@@ -346,6 +494,14 @@ class _Request {
   final TrezorTransformer? transformer;
   final Completer completer;
   TrezorPackage? decodedPackage;
+  Uint8List? firstPacket;
 
   _Request(this.operation, this.transformer, this.completer);
+}
+
+class _PendingAck {
+  final int ackBit;
+  final completer = Completer<void>();
+
+  _PendingAck(this.ackBit);
 }
